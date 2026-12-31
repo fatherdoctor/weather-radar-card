@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **External GeoJSON line overlays.** YAML can now add opt-in `geojson_overlays` for `LineString` and `MultiLineString` data, with property-based colours, safe popups, configurable layer-button icons, independent layer controls, refresh scheduling, shared in-memory caching, and optional bounds / minimum-zoom filtering. See [External GeoJSON overlays](docs/overlays.md#external-geojson-overlays).
-- **GeoJSON overlays from an entity.** A `geojson_overlays` source can set `entity` in place of `url` to draw the GeoJSON Features on that entity's `features` attribute, with no network request. It draws again when the entity changes. A list over 1000 features or 256 KB of JSON is refused, and the last good lines stay. A source that repeats the `id` of an earlier enabled source is not drawn and now gets one console warning.
+- **External GeoJSON overlays.** YAML can now add opt-in `geojson_overlays` for lines, polygons and points, with property-based colours, safe popups, configurable layer-button icons, independent layer controls, refresh scheduling, shared in-memory caching, and optional bounds / minimum-zoom filtering. See [External GeoJSON overlays](docs/overlays.md#external-geojson-overlays).
+- **GeoJSON overlays from an entity.** A `geojson_overlays` source can set `entity` in place of `url` to draw the GeoJSON Features on that entity's `features` attribute, with no network request. It draws again when the entity changes. A list over 1000 features or 256 KB of JSON is refused, and the last good data stays. A source that repeats the `id` of an earlier enabled source is not drawn and now gets one console warning.
+- **Polygons, points and feature styles in GeoJSON overlays.** Points are plain circle markers without clustering. A feature can set its own `stroke`, `fill`, `opacity`, `fill_opacity`, `weight`, `dash`, `label`, `rank` and `popup`; these have priority over the source's colour rules. A feature without a popup no longer takes taps. See [Feature style properties](docs/overlays.md#feature-style-properties).
 
 ## [4.1.0-beta1] - 2026-11-25
 

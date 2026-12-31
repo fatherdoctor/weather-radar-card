@@ -20,13 +20,13 @@ dwd_wind: arrows
 
 ## External GeoJSON overlays
 
-`geojson_overlays` is a YAML-only list of independently switchable external line-data sources. It is generic: it does not contain provider-specific assumptions. The card renders GeoJSON `LineString` and `MultiLineString` features only; it deliberately ignores point and polygon features.
+`geojson_overlays` is a YAML-only list of independently switchable GeoJSON sources. It is generic: it does not contain provider-specific assumptions. The card draws lines (`LineString`, `MultiLineString`), filled polygons (`Polygon`, `MultiPolygon`) and points (`Point`, `MultiPoint`). A point is a plain circle marker, and points are not clustered. The rings of a polygon must be closed. An entry with another geometry type or with malformed coordinates is left out alone.
 
 A source is inactive until it has `enabled: true`. That opt-in prevents a URL placed in a dashboard from creating background browser requests before the dashboard author is ready. Each source `id` must be unique within the card: a later enabled source with the same `id` is not drawn, and the card warns once in the browser console, naming the `id`. With `show_layer_toggles: true`, enabled sources appear beside the built-in overlays using their configured `name`; hiding one removes its Leaflet layer and stops its requests. With `viewer_layer_control: true`, that choice is saved per viewer.
 
-A same-origin URL is requested through Home Assistant's authenticated browser transport, so an integration can expose a protected GeoJSON endpoint; redirects are rejected. A cross-origin URL is requested directly by the browser and must allow cross-origin requests from Home Assistant; the card never sends Home Assistant credentials to it. Use a source whose terms allow the intended reuse and set its `attribution` exactly as required by that source. A URL response may contain at most 1000 features; an over-limit response is refused and the last successful linework remains visible.
+A same-origin URL is requested through Home Assistant's authenticated browser transport, so an integration can expose a protected GeoJSON endpoint; redirects are rejected. A cross-origin URL is requested directly by the browser and must allow cross-origin requests from Home Assistant; the card never sends Home Assistant credentials to it. Use a source whose terms allow the intended reuse and set its `attribution` exactly as required by that source. A URL response may contain at most 1000 features; an over-limit response is refused and the last successful data remains visible.
 
-A source can read an entity instead of a URL: set `entity` in place of `url`. The card then reads the entity's `features` attribute, a list of GeoJSON Features that another integration writes, and makes no network request for it. It draws again when the entity changes (its `last_updated`), and not on other Home Assistant updates. The list may hold at most 1000 entries and take at most 256 KB (262,144 characters) as JSON. A list over either limit, or a `features` value that is not a list, is refused as a whole: the card keeps drawing the last good data and warns once in the browser console, naming the source. An entry with malformed line coordinates is left out alone, and the other lines still draw. A missing or unavailable entity draws nothing. Keep the list small, such as a few tracks an integration computes itself: Home Assistant sends an entity's attributes to every connected browser on each change, and its recorder does not store attributes larger than 16 KB and logs a warning each time it skips them. Large geometry belongs behind a `url`. `refresh_minutes` does not apply to an entity source.
+A source can read an entity instead of a URL: set `entity` in place of `url`. The card then reads the entity's `features` attribute, a list of GeoJSON Features that another integration writes, and makes no network request for it. It draws again when the entity changes (its `last_updated`), and not on other Home Assistant updates. The list may hold at most 1000 entries and take at most 256 KB (262,144 characters) as JSON. A list over either limit, or a `features` value that is not a list, is refused as a whole: the card keeps drawing the last good data and warns once in the browser console, naming the source. A missing or unavailable entity draws nothing. Keep the list small, such as a few tracks an integration computes itself: Home Assistant sends an entity's attributes to every connected browser on each change, and its recorder does not store attributes larger than 16 KB and logs a warning each time it skips them. Large geometry belongs behind a `url`. `refresh_minutes` does not apply to an entity source.
 
 ### Source fields
 
@@ -42,14 +42,32 @@ A source can read an entity instead of a URL: set `entity` in place of `url`. Th
 | `color_property` | no | GeoJSON feature property used to choose a colour. |
 | `color_map` | no | Mapping from exact property values to CSS colours. These are display choices, not provider-defined meanings unless the provider documents them. |
 | `fallback_color` | no | Colour for missing or unrecognised property values. It falls back to `color`, then Leaflet blue. |
-| `popup_fields` | no | Ordered feature-property names to show after a tap/click. No fields means no popup. Values are HTML-escaped. A popup remains open across a refresh only when its GeoJSON feature has a stable `feature.id`. |
+| `popup_fields` | no | Ordered feature-property names to show after a tap/click. A feature has a popup only when one of these fields has a value, or when it has its own `label` or `popup`. Values are HTML-escaped. A popup remains open across a refresh only when its GeoJSON feature has a stable `feature.id`. |
 | `date_properties` | no | Subset of `popup_fields` whose epoch-millisecond numeric or ISO 8601 string values are formatted using the Home Assistant locale. |
 | `attribution` | no | Plain-text source credit shown in each configured popup; it is HTML-escaped. |
-| `refresh_minutes` | no | URL sources only. Positive interval between refresh attempts. Omit it to fetch once for a layer lifetime. A failed refresh retains the last successful linework. |
+| `refresh_minutes` | no | URL sources only. Positive interval between refresh attempts. Omit it to fetch once for a layer lifetime. A failed refresh retains the last successful data. |
 | `bounds` | no | `[west, south, east, north]` WGS84 extent. Outside it, the layer is hidden and it neither fetches nor refreshes. |
 | `min_zoom` | no | Minimum Leaflet map zoom at which the layer may render or fetch. |
 
 Successful supported features are cached in memory by URL so toggling a layer back on, or creating another card instance, can render immediately. The cache is not persisted across a browser reload. Refreshes do not overlap, and teardown aborts a request and clears its timer.
+
+### Feature style properties
+
+A feature can set its own style in its `properties`. The card uses the feature's value first, then the source's rules (`color_property`, `color_map`, `fallback_color`, `color`), then the default. It reads only these properties as style. A value of the wrong type is ignored, and a number out of range is clamped. Text is shown as plain text.
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `stroke` | the source's colour | Line colour: a hex colour, a colour name, or `rgb()`, `rgba()`, `hsl()` or `hsla()` with commas or spaces. |
+| `fill` | the line colour | Fill colour of a polygon or point, in the same forms. |
+| `opacity` | `1` | Line opacity, 0 to 1. |
+| `fill_opacity` | `0.25`; points `0.6` | Fill opacity, 0 to 1. The polygon default is the same as for NWS alerts, so the radar stays visible. |
+| `weight` | `3` | Line width in pixels, 0 to 20. |
+| `dash` | `false` | `true` draws a dashed line. |
+| `label` | none | Popup title, up to 80 characters. |
+| `rank` | `0` | Draw order in this source. A higher rank is drawn on top. |
+| `popup` | none | Popup text, up to 500 characters. It comes after `label` and before `popup_fields`. |
+
+A feature with a popup takes the taps on all of its area, also when `fill_opacity` is `0`. If it is drawn above an NWS alert, a tap there opens the feature's popup and not the alert's. A feature without a popup takes no taps. `rank` does not change the order between two sources, or between a source and the alerts.
 
 ### Ridge to Rivers example
 
