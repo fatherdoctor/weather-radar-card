@@ -3,8 +3,8 @@ import * as L from 'leaflet';
 import type { HomeAssistant } from 'custom-card-helpers';
 import {
   GeoJsonOverlayLayer, enabledGeoJsonSources, colorForFeature, buildPopupHtml, isGeoJsonSourceRelevant,
-  entityChangeKey, entityLineFeatures, MAX_ENTITY_FEATURES, MAX_ENTITY_JSON_LENGTH,
-  _resetGeoJsonOverlayCacheForTests,
+  entityChangeKey, entityFeatures, MAX_ENTITY_FEATURES, MAX_ENTITY_JSON_LENGTH,
+  pathStyleForFeature, sortByRank, FEATURE_STYLE_KEYS, _resetGeoJsonOverlayCacheForTests,
 } from '../src/geojson-overlay-layer';
 
 vi.mock('../src/shared-canvas-renderer', () => ({ sharedCanvasRenderer: () => undefined }));
@@ -425,15 +425,15 @@ describe('GeoJsonOverlayLayer entity source', () => {
   });
 
   const acceptedIds = (hass: HomeAssistant | undefined): unknown[] => {
-    const read = entityLineFeatures(hass, ENTITY);
+    const read = entityFeatures(hass, ENTITY);
     if (!read.ok) throw new Error(`refused: ${read.reason}`);
     return read.features.map((feature) => feature.id);
   };
 
-  it('reads only Feature objects with line geometry from the features attribute', () => {
+  it('reads only Feature objects with a drawable geometry from the features attribute', () => {
     expect(acceptedIds(hassWith([
       line(1),
-      { type: 'Feature', geometry: { type: 'Point', coordinates: [-116.2, 43.7] }, properties: {} },
+      { type: 'Feature', geometry: { type: 'GeometryCollection', geometries: [] }, properties: {} },
       { type: 'LineString', coordinates: [[-116.2, 43.7], [-116.1, 43.8]] },
       null,
       'text',
@@ -442,20 +442,20 @@ describe('GeoJsonOverlayLayer entity source', () => {
   });
 
   it('gives no features for a missing entity or a missing features attribute', () => {
-    expect(entityLineFeatures(undefined, ENTITY)).toEqual({ ok: true, features: [] });
-    expect(entityLineFeatures(hassWith(undefined), ENTITY)).toEqual({ ok: true, features: [] });
+    expect(entityFeatures(undefined, ENTITY)).toEqual({ ok: true, features: [] });
+    expect(entityFeatures(hassWith(undefined), ENTITY)).toEqual({ ok: true, features: [] });
     expect(entityChangeKey(undefined, ENTITY)).toBe('');
   });
 
   it('refuses a features value that is not a list', () => {
-    const read = entityLineFeatures(hassWith({ type: 'FeatureCollection', features: [line(1)] }), ENTITY);
+    const read = entityFeatures(hassWith({ type: 'FeatureCollection', features: [line(1)] }), ENTITY);
     expect(read).toEqual({ ok: false, reason: 'features is not a list' });
   });
 
   it('accepts MAX_ENTITY_FEATURES entries and refuses one more', () => {
     const many = (count: number) => Array.from({ length: count }, (_, index) => line(index));
     expect(acceptedIds(hassWith(many(MAX_ENTITY_FEATURES)))).toHaveLength(MAX_ENTITY_FEATURES);
-    const read = entityLineFeatures(hassWith(many(MAX_ENTITY_FEATURES + 1)), ENTITY);
+    const read = entityFeatures(hassWith(many(MAX_ENTITY_FEATURES + 1)), ENTITY);
     expect(read.ok).toBe(false);
     expect(!read.ok && read.reason).toContain(`${MAX_ENTITY_FEATURES + 1} features`);
   });
@@ -464,7 +464,7 @@ describe('GeoJsonOverlayLayer entity source', () => {
     const withName = (name: string) => [{ ...line(1), properties: { name } }];
     const overhead = JSON.stringify(withName('')).length;
     expect(acceptedIds(hassWith(withName('x'.repeat(MAX_ENTITY_JSON_LENGTH - overhead))))).toEqual([1]);
-    const read = entityLineFeatures(hassWith(withName('x'.repeat(MAX_ENTITY_JSON_LENGTH - overhead + 1))), ENTITY);
+    const read = entityFeatures(hassWith(withName('x'.repeat(MAX_ENTITY_JSON_LENGTH - overhead + 1))), ENTITY);
     expect(read.ok).toBe(false);
     expect(!read.ok && read.reason).toContain('characters as JSON');
   });
@@ -472,7 +472,7 @@ describe('GeoJsonOverlayLayer entity source', () => {
   it('refuses a list that cannot be written as JSON', () => {
     const looped: Record<string, unknown> = { ...line(1) };
     looped.self = looped;
-    expect(entityLineFeatures(hassWith([looped]), ENTITY)).toEqual({ ok: false, reason: 'features cannot be read as JSON' });
+    expect(entityFeatures(hassWith([looped]), ENTITY)).toEqual({ ok: false, reason: 'features cannot be read as JSON' });
   });
 
   it('keeps the last good lines and warns once when an update is refused', async () => {
@@ -661,5 +661,174 @@ describe('GeoJsonOverlayLayer entity source', () => {
     expect(drawnPaths(map)).toHaveLength(1);
     layer.clear();
     map.remove();
+  });
+});
+
+describe('GeoJsonOverlayLayer points, polygons and feature styles', () => {
+  const ENTITY = 'sensor.shapes';
+  const source = { id: 'shapes', name: 'Shapes', entity: ENTITY };
+  const RING = [[-100, 40], [-99, 40], [-99, 41], [-100, 40]];
+  const HOLE = [[-99.5, 40.2], [-99.3, 40.2], [-99.3, 40.4], [-99.5, 40.2]];
+  const feature = (type: string, coordinates: unknown, properties: Record<string, unknown> = {}): GeoJSON.Feature =>
+    ({ type: 'Feature', properties, geometry: { type, coordinates } }) as unknown as GeoJSON.Feature;
+  const hassWith = (features: unknown[], lastUpdated = 't1'): HomeAssistant => ({
+    states: { [ENTITY]: { entity_id: ENTITY, state: 'ok', attributes: { features }, last_updated: lastUpdated } },
+  }) as unknown as HomeAssistant;
+  const point = (properties: Record<string, unknown> = {}) => feature('Point', [-100, 40], properties);
+  const polygon = (properties: Record<string, unknown> = {}) => feature('Polygon', [RING], properties);
+  const line = (properties: Record<string, unknown> = {}) => feature('LineString', [[-100, 40], [-99, 41]], properties);
+
+  function acceptedCount(features: unknown[]): number {
+    const read = entityFeatures(hassWith(features), ENTITY);
+    if (!read.ok) throw new Error(read.reason);
+    return read.features.length;
+  }
+
+  async function draw(features: unknown[]): Promise<{ drawn: L.Layer[]; done: () => void }> {
+    const map = makeMap();
+    const layer = new GeoJsonOverlayLayer(map, () => source, undefined, hassWith(features));
+    await layer.start();
+    const parents: L.Layer[] = [];
+    map.eachLayer((parent) => parents.push(parent));
+    const drawn = parents.flatMap((parent) => parent instanceof L.GeoJSON ? parent.getLayers() : []);
+    return { drawn, done: () => { layer.clear(); map.remove(); } };
+  }
+
+  it('draws a point as a plain circle marker', async () => {
+    const { drawn, done } = await draw([point()]);
+    expect(drawn).toHaveLength(1);
+    expect(drawn[0]).toBeInstanceOf(L.CircleMarker);
+    expect((drawn[0] as L.CircleMarker).getLatLng()).toEqual(L.latLng(40, -100));
+    expect((drawn[0] as L.CircleMarker).options.fill).toBe(true);
+    done();
+  });
+
+  it('draws one circle marker for each position of a MultiPoint', async () => {
+    const { drawn, done } = await draw([feature('MultiPoint', [[-100, 40], [-99, 41]], { stroke: '#aa0000' })]);
+    const circles = (drawn[0] as L.FeatureGroup).getLayers();
+    expect(circles).toHaveLength(2);
+    for (const circle of circles) {
+      expect(circle).toBeInstanceOf(L.CircleMarker);
+      expect((circle as L.CircleMarker).options.color).toBe('#aa0000');
+    }
+    done();
+  });
+
+  it('draws a polygon with its hole, and a MultiPolygon, as filled polygons', async () => {
+    const { drawn, done } = await draw([feature('Polygon', [RING, HOLE]), feature('MultiPolygon', [[RING], [HOLE]])]);
+    expect(drawn).toHaveLength(2);
+    for (const shape of drawn) {
+      expect(shape).toBeInstanceOf(L.Polygon);
+      expect((shape as L.Polygon).options).toMatchObject({ fill: true, fillOpacity: 0.25 });
+    }
+    expect((drawn[0] as L.Polygon).getLatLngs()).toHaveLength(2);
+    done();
+  });
+
+  it('draws points and polygons from a url source, and leaves out only its malformed entries', async () => {
+    const map = makeMap();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      type: 'FeatureCollection', features: [null, point(), feature('Point', ['x', 1]), polygon()],
+    }), { status: 200 })));
+    const layer = new GeoJsonOverlayLayer(map, () => ({ id: 'u', name: 'U', url: 'https://example.invalid/shapes.geojson' }));
+    await layer.start();
+    const parents: L.Layer[] = [];
+    map.eachLayer((parent) => parents.push(parent));
+    expect(parents.flatMap((parent) => parent instanceof L.GeoJSON ? parent.getLayers() : [])).toHaveLength(2);
+    layer.clear();
+    map.remove();
+  });
+
+  it('checks every position of a MultiPoint', () => {
+    expect(acceptedCount([feature('MultiPoint', [[-100, 40], [-99, 41]])])).toBe(1);
+    expect(acceptedCount([
+      feature('MultiPoint', []),
+      feature('MultiPoint', [[-100, 40], null]),
+      feature('MultiPoint', [[-100, 40], ['x', 41]]),
+      feature('MultiPoint', [[-100, 40], [-99, Infinity]]),
+    ])).toBe(0);
+  });
+
+  it('leaves out points and polygons with malformed coordinates', () => {
+    expect(acceptedCount([
+      feature('Point', null), feature('Point', []), feature('Point', [-100]),
+      feature('Polygon', []), feature('Polygon', [RING.slice(0, 3)]),
+      feature('Polygon', [[...RING.slice(0, 3), [-98, 42]]]),
+      feature('Polygon', [[...RING.slice(0, 3), [-100, 42]]]),
+      feature('Polygon', [RING, null]), feature('MultiPolygon', []), feature('MultiPolygon', [[RING], []]),
+    ])).toBe(0);
+  });
+
+  it('keeps the ordered list of style properties', () => {
+    expect(FEATURE_STYLE_KEYS).toEqual([
+      'stroke', 'fill', 'opacity', 'fill_opacity', 'weight', 'dash', 'label', 'rank', 'popup',
+    ]);
+  });
+
+  it('styles a feature from its own properties, then the source rules, then the defaults', () => {
+    const rules = { ...source, color_property: 'level', color_map: { high: '#c62828' }, color: '#6b7280' };
+    expect(pathStyleForFeature(polygon({ level: 'high', stroke: '#00aa00' }), rules)).toMatchObject({ color: '#00aa00', fillColor: '#00aa00' });
+    expect(pathStyleForFeature(polygon({ level: 'high', fill: '#00aa00' }), rules)).toMatchObject({ color: '#c62828', fillColor: '#00aa00' });
+    expect(pathStyleForFeature(polygon({ level: 'low' }), rules)).toMatchObject({ color: '#6b7280' });
+    expect(pathStyleForFeature(polygon(), source)).toMatchObject({
+      color: '#3388ff', fillColor: '#3388ff', opacity: 1, fillOpacity: 0.25, weight: 3, dashArray: undefined,
+    });
+    expect(pathStyleForFeature(polygon({ opacity: 0.5, fill_opacity: 0.4, weight: 2, dash: true }), source)).toMatchObject({
+      opacity: 0.5, fillOpacity: 0.4, weight: 2, dashArray: '6 6',
+    });
+    expect(pathStyleForFeature(point(), source).fillOpacity).toBe(0.6);
+    expect(pathStyleForFeature(line({ fill: '#00aa00' }), source).fill).toBe(false);
+  });
+
+  it('clamps numbers to their range and ignores values of the wrong type', () => {
+    expect(pathStyleForFeature(polygon({ fill_opacity: 7, opacity: 7, weight: 900 }), source))
+      .toMatchObject({ fillOpacity: 1, opacity: 1, weight: 20 });
+    expect(pathStyleForFeature(polygon({ fill_opacity: -1, opacity: -1, weight: -1 }), source))
+      .toMatchObject({ fillOpacity: 0, opacity: 0, weight: 0 });
+    expect(pathStyleForFeature(polygon({ fill_opacity: '1', opacity: null, weight: NaN, dash: 'yes', stroke: 5 }), source))
+      .toMatchObject({ fillOpacity: 0.25, opacity: 1, weight: 3, dashArray: undefined, color: '#3388ff' });
+  });
+
+  it('accepts a colour only when the whole value is one', () => {
+    for (const color of ['#abc', '#aabbcc', '#aabbcc80', 'teal', 'rgb(1, 2, 3)', 'hsla(120, 50%, 50%, 0.5)']) {
+      expect(pathStyleForFeature(line({ stroke: color }), source).color).toBe(color);
+    }
+    for (const color of ['x#aabbcc', '#aabbcc;x', '#abcde', 'url(#a)', 'var(--x)', 'red blue', 'inherit', 'UNSET', '']) {
+      expect(pathStyleForFeature(line({ stroke: color }), source).color).toBe('#3388ff');
+    }
+  });
+
+  it('ignores a colour name the browser does not know', () => {
+    vi.stubGlobal('CSS', { supports: () => false });
+    expect(pathStyleForFeature(line({ stroke: 'muddy' }), source).color).toBe('#3388ff');
+  });
+
+  it('draws lower ranks first and keeps the order of equal ranks', async () => {
+    const ordered = sortByRank([line({ n: 'a', rank: 5 }), point({ n: 'b' }), polygon({ n: 'c', rank: -1 }), line({ n: 'd' })]);
+    expect(ordered.map((item) => item.properties?.n)).toEqual(['c', 'b', 'd', 'a']);
+    const { drawn, done } = await draw([line({ rank: 1 }), polygon()]);
+    expect(drawn[0]).toBeInstanceOf(L.Polygon);
+    done();
+  });
+
+  it('shows label and popup as escaped text before the configured fields', () => {
+    const html = buildPopupHtml({ label: '<b>Zone</b>', popup: '<img src=x>', level: 'high' }, { ...source, popup_fields: ['level'] });
+    expect(html).toContain('&lt;b&gt;Zone&lt;/b&gt;');
+    expect(html).toContain('&lt;img src=x&gt;');
+    expect(html).not.toContain('<img');
+    expect(html.indexOf('Zone')).toBeLessThan(html.indexOf('high'));
+    expect(buildPopupHtml({ label: 'x'.repeat(81), popup: 'y'.repeat(501) }, source)).toContain(`${'x'.repeat(79)}…`);
+    expect(buildPopupHtml({ popup: 'y'.repeat(501) }, source)).toContain(`${'y'.repeat(499)}…`);
+  });
+
+  it('takes taps only on a feature that has a popup', async () => {
+    const { drawn, done } = await draw([polygon(), polygon({ label: 'Zone' }), point({ popup: 'Text' }), polygon({ label: ' ' })]);
+    expect(drawn.map((shape) => (shape as L.Path).options.interactive)).toEqual([false, true, true, false]);
+    expect(drawn.map((shape) => Boolean(shape.getPopup()))).toEqual([false, true, true, false]);
+    const withFields = { ...source, popup_fields: ['level'] };
+    expect(pathStyleForFeature(polygon({ level: 'high' }), withFields).interactive).toBe(true);
+    // No value to show: an empty popup must not take the tap from an alert.
+    expect(pathStyleForFeature(polygon(), withFields).interactive).toBe(false);
+    done();
   });
 });
